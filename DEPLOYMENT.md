@@ -33,8 +33,8 @@ git push -u origin gemeinde
 > **Nicht nach `upstream` pushen.** Das ist das öffentliche Google-Repository.
 
 Sobald der Push durch ist, läuft die Action automatisch. Zu sehen unter
-*Actions* im Repository. Beim ersten Lauf dauert sie einige Minuten, weil zwei
-Architekturen gebaut werden (amd64 und arm64) und der Cache noch leer ist.
+*Actions* im Repository. Gebaut wird nur für amd64 (x86_64). Beim ersten Lauf
+dauert sie etwas länger, weil der Cache noch leer ist.
 
 ### Umzug des Repositories (Oktober 2026)
 
@@ -58,9 +58,9 @@ siehe nächster Abschnitt.
 ### Sichtbarkeit des Images
 
 **Aktueller Stand: öffentlich abrufbar, keine Anmeldung nötig.** Geprüft am
-2026-09-19 gegen die Registry — die Tag-Liste ist anonym abrufbar, und das
-Manifest enthält `linux/amd64` und `linux/arm64`. Auf der Synology genügt also
-`docker compose pull`, unabhängig von der CPU.
+2026-09-19 gegen die Registry — die Tag-Liste ist anonym abrufbar. Das Image
+wird nur für `linux/amd64` gebaut; auf einem Server mit x86_64-CPU genügt also
+`docker compose pull`.
 
 Das Image enthält keine Zugangsdaten; die kommen erst zur Laufzeit aus der
 `.env`.
@@ -252,7 +252,7 @@ zweifach — über LiveKit und über Google. Siehe `ANPASSUNGEN.md`.
 | `denied` beim `docker compose pull` | Image ist privat | Sichtbarkeit umstellen oder `docker login ghcr.io` (Teil 1) |
 | `IMAGE muss gesetzt sein` | `.env` fehlt oder `IMAGE` ist leer | `.env` neben die `docker-compose.yml` legen |
 | Container läuft, aber nicht erreichbar | Portkonflikt auf dem Server | `APP_PORT` in der `.env` ändern |
-| `no matching manifest` | Falsche CPU-Architektur | Die Action baut amd64 und arm64; prüfen, ob der Lauf durchlief |
+| `no matching manifest` | Falsche CPU-Architektur | Die Action baut nur amd64. Für einen ARM-Server `linux/arm64` in `docker.yml` ergänzen und dort `docker/setup-qemu-action` einfügen |
 | Hörer bekommt keinen Ton | App per HTTP über LAN-IP aufgerufen | HTTPS einrichten, siehe T-07 |
 | **Update kommt nicht an**, `pull` sagt „up to date" | In der `.env` steht ein Tag, der nicht mehr gebaut wird — etwa `:gemeinde`. Seit der Umstellung auf „nur `main` veröffentlicht" wird ausschließlich `latest`, `main` und `sha-<commit>` aktualisiert. | `IMAGE=ghcr.io/cghersbruck/cgh-live-translate:latest` setzen, dann `docker compose pull && docker compose up -d --force-recreate` |
 | Hörer verbindet, aber Übersetzung startet nie | Bridge erreicht LiveKit nicht — `LIVEKIT_URL_INTERNAL` fehlt oder zeigt auf die öffentliche Adresse | `LIVEKIT_URL_INTERNAL=ws://cgh-livekit:7880` setzen |
