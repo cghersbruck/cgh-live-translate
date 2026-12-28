@@ -82,6 +82,27 @@ const PAUSIERT_NACH_MS = 5_000;
 const PAUSE_TRENNEN_NACH_MS = 5_000;
 /** Pegel, ab dem ein Eingangsframe als Sprache zaehlt: etwa -50 dBFS. */
 const SPRACHSCHWELLE = 100;
+/** So lange vor Ablauf der goAway-Frist wird spaetestens gewechselt. */
+const WECHSEL_VOR_FRISTENDE_MS = 5_000;
+/** Frist, falls Gemini im goAway keine Restzeit nennt. */
+const FRIST_OHNE_ANGABE_MS = 15_000;
+
+/** Liegt der Pegel (RMS) ueber der Sprachschwelle? */
+function istHoerbar(samples: Int16Array): boolean {
+  // Jeder vierte Wert genuegt fuer eine Pegelschaetzung und spart Rechenzeit.
+  let summe = 0;
+  let n = 0;
+  for (let i = 0; i < samples.length; i += 4) {
+    summe += samples[i] * samples[i];
+    n++;
+  }
+  return n > 0 && Math.sqrt(summe / n) >= SPRACHSCHWELLE;
+}
+
+function pcmAusBase64(base64Audio: string): Int16Array {
+  const pcm = Buffer.from(base64Audio, "base64");
+  return new Int16Array(pcm.buffer, pcm.byteOffset, pcm.byteLength / 2);
+}
 
 export class TranslationBridge {
   private room: Room | null = null;
@@ -93,7 +114,18 @@ export class TranslationBridge {
   private framesSentToGemini: number = 0;
   private framesReceivedFromGemini: number = 0;
   private resumptionHandle: string | null = null;
-  private isReconnecting: boolean = false;
+  /** Neue Verbindung, bis sie die laufende abloest. */
+  private naechste: {
+    ws: WebSocket;
+    /** Setup-Frist, waehrend der Ueberlappung der spaeteste Wechsel. */
+    timer: NodeJS.Timeout;
+    /** Setup fertig: Beide Sessions hoeren zu, im Raum ist nur die alte. */
+    ueberlappt: boolean;
+    /** Handle der neuen Session, gilt erst nach dem Wechsel. */
+    handle: string | null;
+  } | null = null;
+  /** Bis dahin darf die alte Verbindung nach einem goAway weiterlaufen. */
+  private wechselBis: number = 0;
   private stopping: boolean = false;
   private pendingInterimText: string = "";
   private interimTimeout: NodeJS.Timeout | null = null;
@@ -233,6 +265,7 @@ export class TranslationBridge {
     }
     this.pendingInterimText = "";
 
+    this.naechsteVerwerfen();
     if (this.geminiWs) {
       this.geminiWs.close();
       this.geminiWs = null;
@@ -278,6 +311,7 @@ export class TranslationBridge {
         `[TranslationBridge:${this.targetLanguage}] Disconnected from room`
       );
       this.status = "closed";
+      this.naechsteVerwerfen();
     });
 
     this.room.on(
@@ -409,9 +443,13 @@ export class TranslationBridge {
    * Angepasst: Ein gescheiterter Versuch fuehrt nicht mehr in eine
    * Endlosschleife, sondern ueber versuchGescheitert() in begrenztes
    * Wiederholen bzw. in eine sichtbare Stoerung.
+   *
+   * Nach einem goAway laeuft die alte Session weiter, bis die neue hoerbar
+   * spricht (sie braucht nach dem Setup einige Sekunden Anlauf), hoechstens bis
+   * wechselBis. Ist die alte Verbindung weg, uebernimmt die neue sofort.
    */
   private async reconnectGemini(): Promise<void> {
-    if (this.isReconnecting) {
+    if (this.naechste) {
       console.log(
         `[TranslationBridge:${this.targetLanguage}] Reconnection already in progress. Skipping duplicate request.`
       );
@@ -421,7 +459,6 @@ export class TranslationBridge {
     // Waehrend einer Pause wird nicht verbunden - genau das soll ja sparen.
     // Beim Fortsetzen ruft geminiAufwecken() diese Methode erneut auf.
     if (this.ruhend) return;
-    this.isReconnecting = true;
     if (this.wiederholTimer) {
       clearTimeout(this.wiederholTimer);
       this.wiederholTimer = null;
@@ -436,17 +473,15 @@ export class TranslationBridge {
       // handshakeTimeout: Ohne ihn kann ein Verbindungsaufbau unbegrenzt haengen,
       // und dann kommt nie ein close-Ereignis, das den naechsten Versuch ausloest.
       const nextWs = new WebSocket(wsUrl, { handshakeTimeout: 15000 });
-      let nextSetupComplete = false;
 
       // Offen, aber kein setupComplete: gilt ebenfalls als gescheitert.
       const setupTimer = setTimeout(() => {
-        if (!nextSetupComplete) {
-          console.warn(
-            `[TranslationBridge:${this.targetLanguage}] Gemini reconnect setup timeout`
-          );
-          nextWs.terminate();
-        }
+        console.warn(
+          `[TranslationBridge:${this.targetLanguage}] Gemini reconnect setup timeout`
+        );
+        nextWs.terminate();
       }, 15000);
+      this.naechste = { ws: nextWs, timer: setupTimer, ueberlappt: false, handle: null };
 
       nextWs.on("open", () => {
         console.log(
@@ -457,30 +492,24 @@ export class TranslationBridge {
 
       nextWs.on("message", (data: WebSocket.Data) => {
         try {
-          if (!nextSetupComplete) {
+          const naechste = this.naechste;
+          if (naechste?.ws === nextWs) {
             const msg = JSON.parse(data.toString());
-            if (msg.setupComplete) {
+            if (naechste.ueberlappt) {
+              if (!this.uebernimmtMit(msg)) return;
+              this.naechsteUebernehmen();
+            } else if (msg.setupComplete) {
               console.log(
                 `[TranslationBridge:${this.targetLanguage}] Gemini reconnect setup complete`
               );
-              nextSetupComplete = true;
-              clearTimeout(setupTimer);
-              this.geminiSetupComplete = true;
-
-              const oldWs = this.geminiWs;
-              this.geminiWs = nextWs;
-              this.isReconnecting = false;
-
-              if (oldWs && oldWs !== nextWs) {
-                console.log(
-                  `[TranslationBridge:${this.targetLanguage}] Gracefully closing old Gemini WebSocket`
-                );
-                oldWs.removeAllListeners();
-                oldWs.close();
+              const rest = this.wechselBis - Date.now();
+              if (this.geminiWs?.readyState === WebSocket.OPEN && rest > 0) {
+                clearTimeout(naechste.timer);
+                naechste.timer = setTimeout(() => this.naechsteUebernehmen(), rest);
+                naechste.ueberlappt = true;
+              } else {
+                this.naechsteUebernehmen();
               }
-
-              this.verbundenSeit = Date.now();
-              this.wiederhergestellt();
               return;
             }
           }
@@ -501,16 +530,15 @@ export class TranslationBridge {
       });
 
       nextWs.on("close", (code: number, reason: Buffer) => {
-        clearTimeout(setupTimer);
         const reasonStr = reason.toString();
         console.log(
           `[TranslationBridge:${this.targetLanguage}] Gemini reconnect WebSocket closed`,
           { code, reason: reasonStr }
         );
 
-        if (!nextSetupComplete) {
+        if (this.naechste?.ws === nextWs) {
           // Versuch gescheitert, bevor die neue Verbindung uebernommen wurde.
-          this.isReconnecting = false;
+          this.naechsteVerwerfen();
           this.versuchGescheitert(code, reasonStr);
         } else if (this.geminiWs === nextWs) {
           // Die laufende Verbindung ist abgebrochen.
@@ -523,12 +551,72 @@ export class TranslationBridge {
         `[TranslationBridge:${this.targetLanguage}] Gemini reconnect initialization failed:`,
         error
       );
-      this.isReconnecting = false;
       this.versuchGescheitert(
         null,
         error instanceof Error ? error.message : String(error)
       );
     }
+  }
+
+  /**
+   * Nachricht der neuen Session waehrend der Ueberlappung. true: Sie ist
+   * hoerbar (oder muss selbst schon wieder weichen) und loest die alte ab.
+   * Sonst bleibt die Nachricht aus Raum und Untertiteln heraus.
+   */
+  private uebernimmtMit(msg: {
+    goAway?: unknown;
+    sessionResumptionUpdate?: { resumable?: boolean; newHandle?: string };
+    serverContent?: { modelTurn?: { parts?: { inlineData?: { data?: string } }[] } };
+  }): boolean {
+    const update = msg.sessionResumptionUpdate;
+    if (update?.resumable && update.newHandle) this.naechste!.handle = update.newHandle;
+
+    const audio = (msg.serverContent?.modelTurn?.parts ?? []).flatMap(
+      (p) => p.inlineData?.data ?? []
+    );
+    if (msg.goAway || audio.some((b64) => istHoerbar(pcmAusBase64(b64)))) return true;
+    // Auch die verworfene Stille stellt Google in Rechnung.
+    for (const b64 of audio) this.ausgabeZaehlen(b64);
+    return false;
+  }
+
+  /** Die neue Verbindung wird zur laufenden, die alte wird geschlossen. */
+  private naechsteUebernehmen(): void {
+    const naechste = this.naechste;
+    if (!naechste) return;
+    clearTimeout(naechste.timer);
+    this.naechste = null;
+    this.wechselBis = 0;
+
+    const oldWs = this.geminiWs;
+    this.geminiWs = naechste.ws;
+    this.geminiSetupComplete = true;
+    if (naechste.handle) this.resumptionHandle = naechste.handle;
+
+    if (oldWs) {
+      console.log(
+        `[TranslationBridge:${this.targetLanguage}] Gracefully closing old Gemini WebSocket`
+      );
+      oldWs.removeAllListeners();
+      oldWs.close();
+    }
+    // Der Text der neuen Session darf nicht an den der alten angehaengt werden.
+    if (naechste.ueberlappt) this.untertitelAbschliessen();
+
+    this.verbundenSeit = Date.now();
+    this.wiederhergestellt();
+  }
+
+  /** Neue Verbindung aufgeben, die laufende bleibt unberuehrt. */
+  private naechsteVerwerfen(): void {
+    if (!this.naechste) return;
+    const { ws, timer } = this.naechste;
+    this.naechste = null;
+    clearTimeout(timer);
+    ws.removeAllListeners();
+    // close() waehrend des Verbindungsaufbaus loest ein error-Ereignis aus.
+    ws.on("error", () => {});
+    ws.close();
   }
 
   // ---------------------------------------------------------------------
@@ -538,6 +626,11 @@ export class TranslationBridge {
   /** Eine laufende Verbindung ist abgebrochen. */
   private beiVerbindungsabbruch(code: number | null, grund: string): void {
     if (this.status !== "active" || this.stopping) return;
+    // Die Nachfolgerin hoert schon mit: sofort wechseln, das ist kein Ausfall.
+    if (this.naechste?.ueberlappt) {
+      this.naechsteUebernehmen();
+      return;
+    }
     const art = klassifiziere(code, grund);
     console.warn(
       `[TranslationBridge:${this.targetLanguage}] Verbindungsabbruch`,
@@ -619,7 +712,8 @@ export class TranslationBridge {
       zuletzt: jetzt,
       versuche: this.fehlversuche,
     };
-    this.geminiSetupComplete = false;
+    // Nach einem goAway uebersetzt die alte Verbindung bis zum Fristende weiter.
+    this.geminiSetupComplete = this.geminiWs?.readyState === WebSocket.OPEN;
 
     // Eine Zeile je Stoerung, gut auffindbar mit: grep STOERUNG
     if (neu) {
@@ -737,6 +831,8 @@ export class TranslationBridge {
     this.geminiWs = null;
     this.geminiSetupComplete = false;
     this.ruhend = true;
+    this.naechsteVerwerfen();
+    this.wechselBis = 0;
     if (ws) {
       // Listener entfernen: Dieser Abbruch ist gewollt und darf nicht als
       // Verbindungsabbruch gewertet werden.
@@ -759,14 +855,7 @@ export class TranslationBridge {
 
   /** Pegel des Eingangsframes messen, um Sprache von Stille zu trennen. */
   private eingangMessen(samples: Int16Array): void {
-    // Jeder vierte Wert genuegt fuer eine Pegelschaetzung und spart Rechenzeit.
-    let summe = 0;
-    let n = 0;
-    for (let i = 0; i < samples.length; i += 4) {
-      summe += samples[i] * samples[i];
-      n++;
-    }
-    if (n === 0 || Math.sqrt(summe / n) < SPRACHSCHWELLE) return;
+    if (!istHoerbar(samples)) return;
 
     const jetzt = Date.now();
     if (jetzt - this.letzteSprache > PAUSIERT_NACH_MS) this.spracheSeit = jetzt;
@@ -870,7 +959,9 @@ export class TranslationBridge {
       // Handle session resumption update
       if (message.sessionResumptionUpdate) {
         const update = message.sessionResumptionUpdate;
-        if (update.resumable && update.newHandle) {
+        // Ein verworfener Handle (siehe versuchGescheitert) wird nicht durch
+        // einen neueren derselben, noch laufenden Session ersetzt.
+        if (update.resumable && update.newHandle && this.fehlversucheMitHandle < 2) {
           this.resumptionHandle = update.newHandle;
         }
       }
@@ -880,6 +971,10 @@ export class TranslationBridge {
         console.log(
           `[TranslationBridge:${this.targetLanguage}] Received goAway message from Gemini. Time left: ${message.goAway.timeLeft || "unknown"}. Initiating graceful session resumption...`
         );
+        // timeLeft ist eine Protobuf-Dauer, z. B. "50s" oder "49.5s".
+        const rest = parseFloat(message.goAway.timeLeft) * 1000;
+        this.wechselBis =
+          Date.now() + (rest >= 0 ? rest - WECHSEL_VOR_FRISTENDE_MS : FRIST_OHNE_ANGABE_MS);
         this.reconnectGemini().catch((err) => {
           console.error(
             `[TranslationBridge:${this.targetLanguage}] Error during goAway reconnection:`,
@@ -895,9 +990,7 @@ export class TranslationBridge {
       if (parts?.length) {
         for (const part of parts) {
           if (part.inlineData?.data) {
-            const b64: string = part.inlineData.data;
-            this.ausgabeBytes +=
-              (b64.length * 3) / 4 - (b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0);
+            this.ausgabeZaehlen(part.inlineData.data);
             this.framesReceivedFromGemini++;
             if (this.framesReceivedFromGemini <= 3 || this.framesReceivedFromGemini % 100 === 0) {
               console.log(
@@ -933,23 +1026,30 @@ export class TranslationBridge {
       }
 
       // If turn is complete, flush remaining interim buffer and advance the segment id
-      if (serverContent?.turnComplete) {
-        if (this.interimTimeout) {
-          clearTimeout(this.interimTimeout);
-          this.interimTimeout = null;
-        }
-        if (this.pendingInterimText) {
-          this.publishTranscriptionText(this.pendingInterimText, false);
-          this.pendingInterimText = "";
-        }
-        this.transcriptionSegmentId++;
-      }
+      if (serverContent?.turnComplete) this.untertitelAbschliessen();
     } catch (error) {
       console.error(
         `[TranslationBridge:${this.targetLanguage}] Error parsing Gemini message:`,
         error
       );
     }
+  }
+
+  private untertitelAbschliessen(): void {
+    if (this.interimTimeout) {
+      clearTimeout(this.interimTimeout);
+      this.interimTimeout = null;
+    }
+    if (this.pendingInterimText) {
+      this.publishTranscriptionText(this.pendingInterimText, false);
+      this.pendingInterimText = "";
+    }
+    this.transcriptionSegmentId++;
+  }
+
+  private ausgabeZaehlen(b64: string): void {
+    this.ausgabeBytes +=
+      (b64.length * 3) / 4 - (b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0);
   }
 
   /**
@@ -966,13 +1066,7 @@ export class TranslationBridge {
     if (!this.audioSource || this.status === "closed") return;
 
     try {
-      const pcmBuffer = Buffer.from(base64Audio, "base64");
-      const int16 = new Int16Array(
-        pcmBuffer.buffer,
-        pcmBuffer.byteOffset,
-        pcmBuffer.byteLength / 2
-      );
-
+      const int16 = pcmAusBase64(base64Audio);
       const frame = new AudioFrame(int16, this.sampleRate, this.channels, int16.length);
       await this.audioSource.captureFrame(frame);
 
@@ -1173,16 +1267,20 @@ export class TranslationBridge {
         );
       }
 
-      const message = {
+      const message = JSON.stringify({
         realtimeInput: {
           audio: {
             mimeType: `audio/pcm;rate=${this.inputSampleRate}`,
             data: base64,
           },
         },
-      };
+      });
 
-      this.geminiWs.send(JSON.stringify(message));
+      this.geminiWs.send(message);
+      if (this.naechste?.ueberlappt && this.naechste.ws.readyState === WebSocket.OPEN) {
+        this.naechste.ws.send(message);
+        this.eingabeSamples += int16Data.length;
+      }
     } catch (error) {
       console.error(
         `[TranslationBridge:${this.targetLanguage}] Error sending audio to Gemini:`,
