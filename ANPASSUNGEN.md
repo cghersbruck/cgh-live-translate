@@ -61,7 +61,7 @@ Vergleichsbasis für alle späteren Änderungen liefert.
 | `src/app/page.tsx` | **geändert** | Vorauswahl der Sprachen beim Anlegen einer Session auf `GEMEINDE_LANGUAGES` umgestellt (Upstream hatte dort ebenfalls eine feste Liste: en, zh-Hans, hi, es, fr, ar, bn, pt-BR, ru, ur). |
 | `README.md` | **ersetzt** | Eigenes README für Installation, Konfiguration und Nutzung. Das englische Original liegt unverändert als `README.upstream.md` bei. |
 | `src/lib/gemini-stoerung.ts` | **neu** | Einstufung von Gemini-Abbrüchen in endgültig, vorübergehend und unklar — anhand von Close-Code **und** Grundtext, weil Google den eigentlichen Grund als Klartext in Code 1011 transportiert. Dazu deutscher Klartext für die Sendeseite. |
-| `src/lib/translation-bridge.ts` | **geändert (Ausfallerkennung)** | Siehe Abschnitt „Ausfallerkennung". Der größte Eingriff in Upstream-Code; begründet durch den Ausfall vom 2026-10-04. Der goAway-/Resumption-Pfad bleibt in seinem Verhalten unverändert. |
+| `src/lib/translation-bridge.ts` | **geändert (Ausfallerkennung)** | Siehe Abschnitt „Ausfallerkennung". Der größte Eingriff in Upstream-Code; begründet durch den Ausfall vom 2026-10-04. Nach einem `goAway` läuft die alte Verbindung weiter, bis die neue hörbar spricht, siehe „Wechsel nach goAway". |
 | `src/lib/translation-session-manager.ts` | **geändert (Ausfallerkennung)** | Störungsliste je Sprache, die den Abbau der Bridge überlebt; 50-s-Schonfrist nach endgültigem Fehler; Status liefert `gesundheit`, `hoerer` und `stoerung`. |
 | `src/app/api/translate/route.ts` | **geändert** | Bekannte Störung innerhalb der Schonfrist → HTTP 503 mit `Retry-After` statt 500 mit Stacktrace. |
 | `src/app/session/[id]/watch/page.tsx` (erneut) | **geändert** | Stopp-Knopf „Beenden", Media Session API, Audio Session API, Störungshinweis für Besucher. |
@@ -192,7 +192,7 @@ Totalausfall:
 
 | Abbruch | Reaktion |
 | :--- | :--- |
-| `goAway` | Resumption mit Handle — unverändert |
+| `goAway` | Resumption mit Handle, siehe „Wechsel nach goAway" |
 | vorübergehend (1006, Netzfehler, Serverneustart) | Wiederholen nach 1, 2, 5, 10, 20, 30 s, höchstens 2 Minuten |
 | endgültig (Guthaben, Kontingent, Schlüssel, Richtlinie) | sofort Störung, kein schnelles Wiederholen |
 | Wiederholbudget erschöpft | Störung |
@@ -200,6 +200,16 @@ Totalausfall:
 
 Nach zwei Fehlschlägen mit Resumption-Handle wird dieser verworfen und frisch
 begonnen.
+
+**Wechsel nach goAway.** Die neue Session braucht nach dem Setup einige
+Sekunden, bis sie spricht. Deshalb erhalten beide Sessions das Eingangsaudio,
+und im Raum bleibt die alte, bis die neue hörbares Audio liefert. Spätestens
+5 s vor Ablauf von `timeLeft` wird in jedem Fall gewechselt. Scheitert die neue
+Session, übersetzt die alte weiter, und es wird wie in der Tabelle wiederholt.
+Bricht die alte vorher ab, übernimmt die neue sofort. Während der Überlappung
+rechnet Google beide Sessions ab; die Kostenschätzung zählt beide. Die
+Dokumentation von Google sagt nicht, ob die alte Session nach Verwendung ihres
+Handles weiter Audio annimmt.
 
 **Gesundheit statt Statusflag.** Abgeleitet aus dem Audiofluss: `gesund`,
 `pausiert` (keine Sprache am Eingang), `stockend` (Sprache kommt an, aber seit
